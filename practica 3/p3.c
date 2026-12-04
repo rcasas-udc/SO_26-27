@@ -28,6 +28,7 @@
 #include <sys/wait.h>
 #include <ctype.h>
 #include <sys/resource.h>
+#include <signal.h>
 
 #define MAXENTRADA 2048
 
@@ -273,9 +274,17 @@ char *UnirRuta(const char *dir, const char *nombre)
 /*************SHELL COMMANDS************************/
 /* all of them receive the pieces without the command name: arg[0] is the first argument */
 
+// defined in the P3 section
+void BorrarProcesos();
+void BorrarPath();
+void BorrarCadenasEntorno();
+
 void Cmd_fin(char *arg[])
 {
     BorrarLista();
+    BorrarProcesos();
+    BorrarPath();
+    BorrarCadenasEntorno();
     exit(0);
 }
 
@@ -702,6 +711,36 @@ static const Ayuda AYUDAS[] = {
      "\t-vars: addresses of automatic, static and external variables\n"
      "\t-all: -blocks, -funcs and -vars\n"
      "\t-pmap: shows the shell's address space with pmap"},
+    {"showenv", "showenv [-environ|-addr]",
+     "shows the shell's environment, through main's third argument\n"
+     "\t-environ: through the external variable environ\n"
+     "\t-addr: shows environ and main's third argument (as pointers) and where they are stored"},
+    {"showvar", "showvar var",
+     "shows the value and address of the environment variable var,\n"
+     "through main's third argument, environ and getenv"},
+    {"changevar", "changevar [-a|-e|-p] var val",
+     "changes the value of the environment variable var to val\n"
+     "\t-a: through main's third argument\n"
+     "\t-e: through environ\n"
+     "\t-p: with putenv (it creates the variable if it does not exist)"},
+    {"path", "path [-add|-del|-clear|-path] [dir]",
+     "manipulates the shell's path (where it looks for executables).\n"
+     "Without arguments it shows it\n"
+     "\t-add dir: adds dir to the path\n"
+     "\t-del dir: removes dir from the path\n"
+     "\t-clear: empties the path\n"
+     "\t-path: adds the directories in the PATH environment variable"},
+    {"splano", "splano progspec",
+     "executes progspec in a new process in the background and adds it to the list\n"
+     "progspec: [VAR1 VAR2 ...] executable [arg1 arg2 ...]"},
+    {"splanopri", "splanopri prio progspec",
+     "like splano, with the priority of the new process changed to prio"},
+    {"jobs", "jobs",
+     "lists the background processes"},
+    {"deljobs", "deljobs -term|-sig",
+     "deletes background processes from the list\n"
+     "\t-term: the ones that finished normally\n"
+     "\t-sig: the ones that were finished by a signal"},
 };
 
 #define NUM_AYUDAS ((int)(sizeof(AYUDAS) / sizeof(AYUDAS[0])))
@@ -1927,6 +1966,582 @@ void Cmd_fork(char *arg[]){
 }
 
 
+/*************PROCESSES (P3)************************/
+
+extern char **environ;   // unistd.h only declares it with _GNU_SOURCE
+char **arg3;             // main's third argument (the environment main received)
+char ***dirArg3;         // the address where main keeps it
+
+// the strings we create for the environment have to stay alive while they are in it
+// (putenv does not copy them), so they are kept here and freed when the shell ends
+struct cadena {
+    char *texto;
+    struct cadena *sig;
+};
+
+struct cadena *cadenasEntorno = NULL;
+
+char *NuevaCadenaEntorno(char *var, char *valor)
+{
+    struct cadena *c = malloc(sizeof(struct cadena));
+    size_t lon = strlen(var) + strlen(valor) + 2;
+
+    if (c == NULL)
+        return NULL;
+    if ((c->texto = malloc(lon)) == NULL) {
+        free(c);
+        return NULL;
+    }
+    snprintf(c->texto, lon, "%s=%s", var, valor);
+    c->sig = cadenasEntorno;
+    cadenasEntorno = c;
+    return c->texto;
+}
+
+void BorrarCadenasEntorno()
+{
+    struct cadena *aux;
+
+    while (cadenasEntorno != NULL) {
+        aux = cadenasEntorno;
+        cadenasEntorno = aux->sig;
+        free(aux->texto);
+        free(aux);
+    }
+}
+
+// position of var in the environment e, or -1 (with errno = ENOENT) if it is not there
+int BuscarVariable(char *var, char *e[])
+{
+    size_t lon = strlen(var);
+    int i;
+
+    for (i = 0; e[i] != NULL; i++)
+        if (!strncmp(e[i], var, lon) && e[i][lon] == '=')
+            return i;
+    errno = ENOENT;
+    return -1;
+}
+
+// changes the variable directly in the array, without putenv; it never creates a new one
+int CambiarVariable(char *var, char *valor, char *e[])
+{
+    int pos;
+    char *aux;
+
+    if ((pos = BuscarVariable(var, e)) == -1)
+        return -1;
+    if ((aux = NuevaCadenaEntorno(var, valor)) == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    e[pos] = aux;
+    return pos;
+}
+
+void MostrarEntorno(char *e[], char *nombre)
+{
+    int i;
+
+    for (i = 0; e[i] != NULL; i++)
+        printf("%p->%s[%d]=(%p) %s\n", (void *) &e[i], nombre, i, (void *) e[i], e[i]);
+}
+
+void Cmd_showenv(char *arg[])
+{
+    if (arg[0] == NULL)
+        MostrarEntorno(arg3, "main arg3");
+    else if (!strcmp(arg[0], "-environ"))
+        MostrarEntorno(environ, "environ");
+    else if (!strcmp(arg[0], "-addr")) {
+        printf("environ:   %p (stored at %p)\n", (void *) environ, (void *) &environ);
+        printf("main arg3: %p (stored at %p)\n", (void *) arg3, (void *) dirArg3);
+    }
+    else
+        printf("Usage: showenv [-environ|-addr]\n");
+}
+
+void Cmd_showvar(char *arg[])
+{
+    int pos;
+    char *valor;
+
+    if (arg[0] == NULL) {
+        MostrarEntorno(arg3, "main arg3");
+        return;
+    }
+
+    if ((pos = BuscarVariable(arg[0], arg3)) != -1)
+        printf("With main arg3: %s (%p) @%p\n", arg3[pos], (void *) arg3[pos], (void *) &arg3[pos]);
+    else
+        printf("With main arg3: %s not found\n", arg[0]);
+
+    if ((pos = BuscarVariable(arg[0], environ)) != -1)
+        printf("With environ:   %s (%p) @%p\n", environ[pos], (void *) environ[pos], (void *) &environ[pos]);
+    else
+        printf("With environ:   %s not found\n", arg[0]);
+
+    if ((valor = getenv(arg[0])) != NULL)
+        printf("With getenv:    %s (%p)\n", valor, (void *) valor);
+    else
+        printf("With getenv:    %s not found\n", arg[0]);
+}
+
+void Cmd_changevar(char *arg[])
+{
+    char *cad;
+
+    if (NumArgs(arg) != 3) {
+        printf("Usage: changevar [-a|-e|-p] var val\n");
+        return;
+    }
+
+    if (!strcmp(arg[0], "-a")) {
+        if (CambiarVariable(arg[1], arg[2], arg3) == -1)
+            ErrorSis("change variable", arg[1]);
+    }
+    else if (!strcmp(arg[0], "-e")) {
+        if (CambiarVariable(arg[1], arg[2], environ) == -1)
+            ErrorSis("change variable", arg[1]);
+    }
+    else if (!strcmp(arg[0], "-p")) {
+        // putenv creates the variable if it does not exist
+        if ((cad = NuevaCadenaEntorno(arg[1], arg[2])) == NULL) {
+            printf("Cannot allocate memory\n");
+            return;
+        }
+        if (putenv(cad) != 0)
+            ErrorSis("change variable", arg[1]);
+    }
+    else
+        printf("Usage: changevar [-a|-e|-p] var val\n");
+}
+
+// the shell's own path: the directories where it looks for executables, in order
+struct directorio {
+    char *nombre;
+    struct directorio *sig;
+};
+
+struct directorio *listaPath = NULL;
+
+// returns 0 if it was added, 1 if it was already there and -1 if there is no memory
+int AnadirDirectorio(char *dir)
+{
+    struct directorio *ant = NULL, *p = listaPath, *nuevo;
+
+    while (p != NULL) {
+        if (!strcmp(p->nombre, dir))
+            return 1;
+        ant = p;
+        p = p->sig;
+    }
+
+    if ((nuevo = malloc(sizeof(struct directorio))) == NULL)
+        return -1;
+    if ((nuevo->nombre = strdup(dir)) == NULL) {
+        free(nuevo);
+        return -1;
+    }
+    nuevo->sig = NULL;
+    if (ant == NULL)
+        listaPath = nuevo;
+    else
+        ant->sig = nuevo;
+    return 0;
+}
+
+int EliminarDirectorio(char *dir)
+{
+    struct directorio *ant = NULL, *p = listaPath;
+
+    while (p != NULL && strcmp(p->nombre, dir)) {
+        ant = p;
+        p = p->sig;
+    }
+    if (p == NULL)
+        return -1;
+
+    if (ant == NULL)
+        listaPath = p->sig;
+    else
+        ant->sig = p->sig;
+    free(p->nombre);
+    free(p);
+    return 0;
+}
+
+void BorrarPath()
+{
+    struct directorio *aux;
+
+    while (listaPath != NULL) {
+        aux = listaPath;
+        listaPath = aux->sig;
+        free(aux->nombre);
+        free(aux);
+    }
+}
+
+void ImportarPath()
+{
+    char *path = getenv("PATH"), *copia, *dir;
+    int n = 0;
+
+    if (path == NULL) {
+        printf("There is no PATH variable in the environment\n");
+        return;
+    }
+    // strtok writes on the string, and the one getenv returns is the environment itself
+    if ((copia = strdup(path)) == NULL) {
+        printf("Cannot allocate memory\n");
+        return;
+    }
+    for (dir = strtok(copia, ":"); dir != NULL; dir = strtok(NULL, ":"))
+        if (AnadirDirectorio(dir) == 0)
+            n++;
+    free(copia);
+    printf("Imported %d directories from PATH\n", n);
+}
+
+void Cmd_path(char *arg[])
+{
+    struct directorio *p;
+
+    if (arg[0] == NULL) {
+        if (listaPath == NULL)
+            printf("The path is empty\n");
+        for (p = listaPath; p != NULL; p = p->sig)
+            printf("%s\n", p->nombre);
+    }
+    else if (!strcmp(arg[0], "-clear"))
+        BorrarPath();
+    else if (!strcmp(arg[0], "-path"))
+        ImportarPath();
+    else if (arg[1] == NULL)
+        printf("Usage: path [-add|-del|-clear|-path] [dir]\n");
+    else if (!strcmp(arg[0], "-add")) {
+        int res = AnadirDirectorio(arg[1]);
+
+        if (res == -1)
+            printf("Cannot allocate memory\n");
+        else if (res == 1)
+            printf("%s is already in the path\n", arg[1]);
+    }
+    else if (!strcmp(arg[0], "-del")) {
+        if (EliminarDirectorio(arg[1]) == -1)
+            printf("%s is not in the path\n", arg[1]);
+    }
+    else
+        printf("Usage: path [-add|-del|-clear|-path] [dir]\n");
+}
+
+// looks for the executable in the shell's path, like a real shell does with PATH.
+// a name with a / is used as it is
+char *BuscarEjecutable(char *nombre, char *buf, size_t tam)
+{
+    struct directorio *d;
+
+    if (strchr(nombre, '/') != NULL)
+        return nombre;
+    for (d = listaPath; d != NULL; d = d->sig) {
+        snprintf(buf, tam, "%s/%s", d->nombre, nombre);
+        if (access(buf, X_OK) == 0)
+            return buf;
+    }
+    return nombre;   // not found: execv will fail and say why
+}
+
+// runs the program described by arg (a progspec: [VAR1 VAR2 ...] executable [args...])
+// in the current process, with priority *prio if prio is not NULL.
+// it only returns if something fails, and it has already printed the error
+int Ejecutar(char *arg[], int *prio)
+{
+    char *entorno[MAXENTRADA / 2];
+    char buf[PATH_MAX], *ejecutable;
+    int i, n = 0, pos;
+
+    // the first words that are names of environment variables make up the new environment
+    for (i = 0; arg[i] != NULL && (pos = BuscarVariable(arg[i], environ)) != -1; i++)
+        entorno[n++] = environ[pos];
+    entorno[n] = NULL;
+
+    if (arg[i] == NULL) {
+        printf("Missing the program to execute\n");
+        return -1;
+    }
+    if (prio != NULL && setpriority(PRIO_PROCESS, 0, *prio) == -1) {
+        ErrorSis("change priority", NULL);
+        return -1;
+    }
+
+    ejecutable = BuscarEjecutable(arg[i], buf, sizeof(buf));
+    if (n == 0)
+        execv(ejecutable, arg + i);   // keeps the current environment
+    else
+        execve(ejecutable, arg + i, entorno);
+    ErrorSis("execute", arg[i]);
+    return -1;
+}
+
+// priority for setpriority: from -20 (most) to 19 (least)
+int LeerPrioridad(char *s, int *prio)
+{
+    char *fin;
+    long v;
+
+    errno = 0;
+    v = strtol(s, &fin, 10);
+    if (errno != 0 || *s == '\0' || *fin != '\0' || v < -20 || v > 19)
+        return -1;
+    *prio = (int) v;
+    return 0;
+}
+
+// the background processes list
+typedef enum {
+    ACTIVE, FINISHED, SIGNALED, STOPPED
+} estadoProc;
+
+const char *NOMBRE_ESTADO[] = {"ACTIVE", "FINISHED", "SIGNALED", "STOPPED"};
+
+struct proceso {
+    pid_t pid;
+    time_t inicio;
+    estadoProc estado;
+    int valor;        // the exit value if FINISHED, the signal if SIGNALED or STOPPED
+    char *comando;
+    struct proceso *sig;
+};
+
+struct proceso *procesos = NULL;
+
+struct SENAL {
+    char *nombre;
+    int numero;
+};
+
+static struct SENAL SENALES[] = {
+    {"HUP", SIGHUP}, {"INT", SIGINT}, {"QUIT", SIGQUIT}, {"ILL", SIGILL},
+    {"TRAP", SIGTRAP}, {"ABRT", SIGABRT}, {"BUS", SIGBUS}, {"FPE", SIGFPE},
+    {"KILL", SIGKILL}, {"USR1", SIGUSR1}, {"SEGV", SIGSEGV}, {"USR2", SIGUSR2},
+    {"PIPE", SIGPIPE}, {"ALRM", SIGALRM}, {"TERM", SIGTERM}, {"CHLD", SIGCHLD},
+    {"CONT", SIGCONT}, {"STOP", SIGSTOP}, {"TSTP", SIGTSTP}, {"TTIN", SIGTTIN},
+    {"TTOU", SIGTTOU}, {"URG", SIGURG}, {"XCPU", SIGXCPU}, {"XFSZ", SIGXFSZ},
+    {"VTALRM", SIGVTALRM}, {"PROF", SIGPROF}, {"SYS", SIGSYS},
+    {NULL, 0}
+};
+
+char *NombreSenal(int sen)
+{
+    static char desconocida[16];
+    int i;
+
+    for (i = 0; SENALES[i].nombre != NULL; i++)
+        if (SENALES[i].numero == sen)
+            return SENALES[i].nombre;
+    snprintf(desconocida, sizeof(desconocida), "SIG%d", sen);
+    return desconocida;
+}
+
+// returns -1 if there is no memory (the process keeps running, it is just not in the list)
+int AnadirProceso(pid_t pid, char *arg[])
+{
+    struct proceso *nuevo, *p;
+    int i, tam = 0;
+
+    for (i = 0; arg[i] != NULL; i++)
+        tam += strlen(arg[i]) + 1;
+    if ((nuevo = malloc(sizeof(struct proceso))) == NULL)
+        return -1;
+    if ((nuevo->comando = malloc(tam)) == NULL) {
+        free(nuevo);
+        return -1;
+    }
+    // the command line is rebuilt from the pieces, like in writestr
+    strcpy(nuevo->comando, arg[0]);
+    for (i = 1; arg[i] != NULL; i++) {
+        strcat(nuevo->comando, " ");
+        strcat(nuevo->comando, arg[i]);
+    }
+    nuevo->pid = pid;
+    nuevo->inicio = time(NULL);
+    nuevo->estado = ACTIVE;
+    nuevo->valor = 0;
+    nuevo->sig = NULL;
+
+    // at the end, so they are listed in the order they were launched
+    if (procesos == NULL)
+        procesos = nuevo;
+    else {
+        for (p = procesos; p->sig != NULL; p = p->sig)
+            ;
+        p->sig = nuevo;
+    }
+    return 0;
+}
+
+void BorrarProcesos()
+{
+    struct proceso *aux;
+
+    while (procesos != NULL) {
+        aux = procesos;
+        procesos = aux->sig;
+        free(aux->comando);
+        free(aux);
+    }
+}
+
+// waitpid tells us about changes, not the state, and the end only once:
+// after that the process no longer exists and waitpid would fail
+void ActualizarProceso(struct proceso *p)
+{
+    int st;
+
+    if (p->estado == FINISHED || p->estado == SIGNALED)
+        return;
+    // WNOHANG: do not wait, it returns 0 if nothing has changed
+    if (waitpid(p->pid, &st, WNOHANG | WUNTRACED | WCONTINUED) != p->pid)
+        return;
+
+    if (WIFEXITED(st)) {
+        p->estado = FINISHED;
+        p->valor = WEXITSTATUS(st);
+    }
+    else if (WIFSIGNALED(st)) {
+        p->estado = SIGNALED;
+        p->valor = WTERMSIG(st);
+    }
+    else if (WIFSTOPPED(st)) {
+        p->estado = STOPPED;
+        p->valor = WSTOPSIG(st);
+    }
+    else if (WIFCONTINUED(st)) {
+        p->estado = ACTIVE;
+        p->valor = 0;
+    }
+}
+
+void ImprimirProceso(struct proceso *p)
+{
+    char fecha[32], prio[8], valor[16];
+    int pr;
+
+    strftime(fecha, sizeof(fecha), "%Y/%m/%d %H:%M:%S", localtime(&p->inicio));
+
+    // the priority can change, so it is asked for now. getpriority can return -1
+    // as a valid priority, so errno is what tells us whether it failed
+    errno = 0;
+    pr = getpriority(PRIO_PROCESS, p->pid);
+    if (pr == -1 && errno != 0)
+        strcpy(prio, "-");   // the process no longer exists
+    else
+        snprintf(prio, sizeof(prio), "%d", pr);
+
+    if (p->estado == SIGNALED || p->estado == STOPPED)
+        snprintf(valor, sizeof(valor), "%s", NombreSenal(p->valor));
+    else
+        snprintf(valor, sizeof(valor), "%03d", p->valor);
+
+    printf("%6d %s p=%s %s (%s) %s\n",
+           (int) p->pid, fecha, prio, NOMBRE_ESTADO[p->estado], valor, p->comando);
+}
+
+void Cmd_jobs(char *arg[])
+{
+    struct proceso *p;
+
+    for (p = procesos; p != NULL; p = p->sig) {
+        ActualizarProceso(p);
+        ImprimirProceso(p);
+    }
+}
+
+void Cmd_deljobs(char *arg[])
+{
+    struct proceso *ant = NULL, *p, *aux;
+    int i, term = 0, sen = 0;
+
+    if (arg[0] == NULL) {
+        Cmd_jobs(arg);
+        return;
+    }
+    for (i = 0; arg[i] != NULL; i++) {
+        if (!strcmp(arg[i], "-term"))
+            term = 1;
+        else if (!strcmp(arg[i], "-sig"))
+            sen = 1;
+        else {
+            printf("Usage: deljobs -term|-sig\n");
+            return;
+        }
+    }
+
+    p = procesos;
+    while (p != NULL) {
+        ActualizarProceso(p);
+        if ((term && p->estado == FINISHED) || (sen && p->estado == SIGNALED)) {
+            aux = p;
+            p = p->sig;
+            if (ant == NULL)
+                procesos = p;
+            else
+                ant->sig = p;
+            free(aux->comando);
+            free(aux);
+        }
+        else {
+            ant = p;
+            p = p->sig;
+        }
+    }
+}
+
+void LanzarSegundoPlano(char *arg[], int *prio)
+{
+    pid_t pid;
+
+    fflush(stdout);   // so the child does not get a copy of what is still in the buffer
+    if ((pid = fork()) == -1) {
+        ErrorSis("create process", NULL);
+        return;
+    }
+    if (pid == 0) {
+        Ejecutar(arg, prio);
+        // only reached if it failed: the error is already printed
+        fflush(stdout);
+        _exit(255);
+    }
+    // the parent does not wait: the process goes to the list
+    if (AnadirProceso(pid, arg) == -1)
+        printf("Cannot add process %d to the list: not enough memory\n", (int) pid);
+}
+
+void Cmd_splano(char *arg[])
+{
+    if (arg[0] == NULL) {
+        printf("Usage: splano progspec\n");
+        return;
+    }
+    LanzarSegundoPlano(arg, NULL);
+}
+
+void Cmd_splanopri(char *arg[])
+{
+    int prio;
+
+    if (NumArgs(arg) < 2) {
+        printf("Usage: splanopri prio progspec\n");
+        return;
+    }
+    if (LeerPrioridad(arg[0], &prio) == -1) {
+        printf("Invalid priority: %s (from -20 to 19)\n", arg[0]);
+        return;
+    }
+    LanzarSegundoPlano(arg + 1, &prio);
+}
+
 /**************************SHELL**************************/
 
 struct COMANDO {
@@ -1969,6 +2584,14 @@ static struct COMANDO C[] = {
     {"setuid", Cmd_setuid},
     {"prio", Cmd_prio},
     {"fork", Cmd_fork},
+    {"showenv", Cmd_showenv},
+    {"showvar", Cmd_showvar},
+    {"changevar", Cmd_changevar},
+    {"path", Cmd_path},
+    {"splano", Cmd_splano},
+    {"splanopri", Cmd_splanopri},
+    {"jobs", Cmd_jobs},
+    {"deljobs", Cmd_deljobs},
     {NULL, NULL}            /*NULL marks the end of the array*/
 };
 
@@ -2005,11 +2628,16 @@ void ProcesarEntrada(char *entrada)
     DecidirComando(tr);
 }
 
-int main()
+int main(int argc, char *argv[], char *envp[])
 {
     char entrada[MAXENTRADA];
 
+    arg3 = envp;
+    dirArg3 = &envp;
     CargarHeredados();
+    // ./a.out -p starts with the system PATH already in the shell's path
+    if (argc > 1 && !strcmp(argv[1], "-p"))
+        ImportarPath();
 
     while (1) {
         printf("-> ");
