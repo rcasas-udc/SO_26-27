@@ -2541,6 +2541,34 @@ void Cmd_splanopri(char *arg[])
     }
     LanzarSegundoPlano(arg + 1, &prio);
 }
+void FreeEnv(char *env[]){
+    for (int n = 0; env[n] != NULL; n++)
+        free(env[n]);
+    env[0] = NULL;
+}
+
+int ParseProgSpec(char *arg[], char *env[]){
+    int i = 0, n = 0;
+
+    while (arg[i] != NULL && getenv(arg[i]) != NULL) {
+        env[n] = malloc(strlen(arg[i]) + strlen(getenv(arg[i])) + 2);
+        if (env[n] == NULL) {
+            ErrorSis("allocate memory", NULL);
+            env[n] = NULL;
+            FreeEnv(env);
+            return -1;
+        }
+        sprintf(env[n], "%s=%s", arg[i], getenv(arg[i]));
+        n++;
+        i++;
+    }
+    env[n] = NULL;
+    if (arg[i] == NULL) {
+        FreeEnv(env);
+        return -1;
+    }
+    return i;
+}
 
 char *SearchExec(char *name, char *buf, size_t size){
     char *path, *copy, *dir;
@@ -2588,7 +2616,7 @@ int ReadPrio(char *s, int *value){
 }
 
 void RunFg(char *arg[], int usePrio, int value){
-    char *env[MAXARGS];
+    char *env[MAXENTRADA];
     int pos = ParseProgSpec(arg, env);
     pid_t pid;
 
@@ -2613,7 +2641,7 @@ void RunFg(char *arg[], int usePrio, int value){
 }
 
 void Cmd_ejec(char *arg[]){
-    char *env[MAXARGS];
+    char *env[MAXENTRADA];
     int pos = ParseProgSpec(arg, env);
 
     if (pos == -1) {
