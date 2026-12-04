@@ -2636,7 +2636,7 @@ void Cmd_ejecpri(char *arg[]){
         return;
     }
     if (setpriority(PRIO_PROCESS, 0, value) == -1) {
-        ErrorSis("set priority of", arg[0]);w
+        ErrorSis("set priority of", arg[0]);
         return;
     }
     Cmd_ejec(&arg[1]);
