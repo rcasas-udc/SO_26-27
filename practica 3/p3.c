@@ -1,5 +1,5 @@
 /*
- * Operating Systems - Lab Assignment 1
+ * Operating Systems - Lab Assignment 3
  *
  * Authors:
  *   Francisco Martínez Rubido    login: f.martinezr@udc.es
@@ -274,7 +274,8 @@ char *UnirRuta(const char *dir, const char *nombre)
 /*************SHELL COMMANDS************************/
 /* all of them receive the pieces without the command name: arg[0] is the first argument */
 
-// defined in the P3 section
+// defined later in the file
+void BorrarListaMemoria();
 void BorrarProcesos();
 void BorrarPath();
 void BorrarCadenasEntorno();
@@ -282,6 +283,7 @@ void BorrarCadenasEntorno();
 void Cmd_fin(char *arg[])
 {
     BorrarLista();
+    BorrarListaMemoria();
     BorrarProcesos();
     BorrarPath();
     BorrarCadenasEntorno();
@@ -741,6 +743,26 @@ static const Ayuda AYUDAS[] = {
      "deletes background processes from the list\n"
      "\t-term: the ones that finished normally\n"
      "\t-sig: the ones that were finished by a signal"},
+    {"getuid", "getuid",
+     "shows the process's credentials (real and effective)"},
+    {"setuid", "setuid [-l] id",
+     "changes the process's effective credential to id (a uid, or a login with -l).\n"
+     "Without arguments it shows the credentials"},
+    {"prio", "prio [pid [value]]",
+     "shows the priority of process pid, or changes it to value (from -20 to 19).\n"
+     "Without arguments it shows the shell's priority"},
+    {"fork", "fork",
+     "the shell creates a child with fork and waits for it to end;\n"
+     "the child goes on running as the shell"},
+    {"ejec", "ejec progspec",
+     "executes progspec without creating a process: the program replaces the shell\n"
+     "progspec: [VAR1 VAR2 ...] executable [arg1 arg2 ...]"},
+    {"ejecpri", "ejecpri prio progspec",
+     "like ejec, with the priority changed to prio"},
+    {"pplano", "pplano progspec",
+     "executes progspec in a new process in the foreground (the shell waits for it)"},
+    {"pplanopri", "pplanopri prio progspec",
+     "like pplano, with the priority of the new process changed to prio"},
 };
 
 #define NUM_AYUDAS ((int)(sizeof(AYUDAS) / sizeof(AYUDAS[0])))
@@ -1436,6 +1458,26 @@ void LiberarBloque(tList *list, node *pos)
     RemoveList(list, pos);
 }
 
+// when the shell ends: frees every block without printing anything
+void BorrarListaMemoria()
+{
+    node *pos;
+
+    while (list.head != NULL) {
+        pos = list.head;
+        if (pos->type == MALLOC_MEM)
+            free(pos->address);
+        else if (pos->type == SHARED_MEM)
+            shmdt(pos->address);
+        else {
+            munmap(pos->address, pos->size);
+            if (pos->df != -1)
+                close(pos->df);
+        }
+        RemoveList(&list, pos);
+    }
+}
+
 // tipo -1 shows all the blocks, otherwise only the ones of that type
 void MemoryList(tList *list, int tipo)
 {
@@ -1859,6 +1901,7 @@ void Pmap()
     if (hijo == 0) {
         execlp("pmap", "pmap", pid, NULL);
         ErrorSis("execute", "pmap");
+        fflush(stdout);   // _exit does not empty the buffer
         _exit(1);
     }
     waitpid(hijo, NULL, 0);
@@ -1892,24 +1935,6 @@ void Cmd_memory(char *arg[])
             printf("Usage: memory [-blocks|-funcs|-vars|-all|-pmap]\n");
     }
 }
-
-void Cmd_getuid(char *arg[]){
-    uid_t realid = getuid();
-    uid_t efecid = geteuid();
-    printf("REAL: %d EFECTIVE: %d\n", realid, efecid);
-}
-
-void Cmd_setuid(char *arg[]){
-uid_t uid;
-    if (arg[0] == NULL)
-        printf("this command needs more arguments\n");
-    else if (!strcmp(arg[0], "-l")) {
-        if (arg[1]!=NULL){
-            struct passwd *p = getpwnam(arg[1]);
-            if (p!=NULL){
-                uid = p->pw_uid;
-                if(setuid(uid)==-1)
-                    ErrorSis("set credential", arg[1]);
 
 /*************PROCESSES (P3)************************/
 
@@ -2215,12 +2240,19 @@ int Ejecutar(char *arg[], int *prio)
         printf("Missing the program to execute\n");
         return -1;
     }
+    ejecutable = BuscarEjecutable(arg[i], buf, sizeof(buf));
+    // checked before changing the priority: with ejecpri this process is the shell
+    // itself, and if the program does not exist the shell must keep its priority
+    if (access(ejecutable, X_OK) == -1) {
+        ErrorSis("execute", arg[i]);
+        return -1;
+    }
     if (prio != NULL && setpriority(PRIO_PROCESS, 0, *prio) == -1) {
         ErrorSis("change priority", NULL);
         return -1;
     }
 
-    ejecutable = BuscarEjecutable(arg[i], buf, sizeof(buf));
+    fflush(stdout);   // with ejec, whatever is still in the buffer would be lost
     if (n == 0)
         execv(ejecutable, arg + i);   // keeps the current environment
     else
@@ -2486,72 +2518,127 @@ void Cmd_splanopri(char *arg[])
     }
     LanzarSegundoPlano(arg + 1, &prio);
 }
-void Cmd_getuid(char *arg[]){
-    uid_t realid = getuid();
-    uid_t efecid = geteuid();
-    printf("Real credential: %d\nEfective credential: %d\n", realid, efecid);
+// a uid with its login name, if the user exists
+void ImprimirCredencial(char *tipo, uid_t uid)
+{
+    struct passwd *p = getpwuid(uid);
+
+    printf("%s credential: %lu (%s)\n", tipo, (unsigned long) uid,
+           p != NULL ? p->pw_name : "???");
 }
 
-void Cmd_setuid(char *arg[]){
+void Cmd_getuid(char *arg[])
+{
+    ImprimirCredencial("Real", getuid());
+    ImprimirCredencial("Effective", geteuid());
+}
+
+void Cmd_setuid(char *arg[])
+{
+    struct passwd *p;
     uid_t uid;
-    if (arg[0] == NULL)
+    char *nombre, *fin;
+    long v;
+
+    if (arg[0] == NULL) {
         Cmd_getuid(arg);
-    else if (!strcmp(arg[0], "-l")) {
-        if (arg[1]!=NULL){
-            struct passwd *p = getpwnam(arg[1]);
-            if (p!=NULL){
-                uid = p->pw_uid;
-                if(setuid(uid)==-1)
-                    ErrorSis("set credential", arg[1]);
-            }
-            else
-                printf("Invalid id\n");
+        return;
+    }
+
+    if (!strcmp(arg[0], "-l")) {
+        if (arg[1] == NULL) {
+            printf("Usage: setuid [-l] id\n");
+            return;
         }
-        else
-            printf("this command needs more arguments\n");
+        nombre = arg[1];
+        if ((p = getpwnam(nombre)) == NULL) {
+            printf("Unknown login: %s\n", nombre);
+            return;
+        }
+        uid = p->pw_uid;
     }
-    else{
-        uid = atoi(arg[0]);
-        if(setuid(uid)==-1)
-            ErrorSis("set credential", arg[0]);
+    else {
+        nombre = arg[0];
+        errno = 0;
+        v = strtol(nombre, &fin, 10);
+        if (errno != 0 || *fin != '\0' || v < 0 || v > INT_MAX) {
+            printf("Invalid uid: %s\n", nombre);
+            return;
+        }
+        uid = (uid_t) v;
     }
+
+    // without privileges it only accepts the real uid or the saved one,
+    // and it only changes the effective credential
+    if (setuid(uid) == -1)
+        ErrorSis("change credential to", nombre);
 }
 
-void Cmd_prio(char *arg[]){
-    int pid, value, prio;
-    if (arg[0] == NULL){
-        pid = getpid();
+int LeerPid(char *s, pid_t *pid)
+{
+    char *fin;
+    long v;
+
+    errno = 0;
+    v = strtol(s, &fin, 10);
+    if (errno != 0 || *s == '\0' || *fin != '\0' || v < 0 || v > INT_MAX)
+        return -1;
+    *pid = (pid_t) v;
+    return 0;
+}
+
+// without arguments it shows the shell's own priority
+void Cmd_prio(char *arg[])
+{
+    pid_t pid = getpid();
+    int prio;
+
+    if (arg[0] != NULL && arg[1] != NULL && arg[2] != NULL) {
+        printf("Usage: prio [pid [value]]\n");
+        return;
     }
-    else
-        pid = atoi(arg[0]);
-    if (arg[1]==NULL){
+    if (arg[0] != NULL && LeerPid(arg[0], &pid) == -1) {
+        printf("Invalid pid: %s\n", arg[0]);
+        return;
+    }
+
+    // arg[1] is only looked at if there is an arg[0]: otherwise it is past the NULL
+    if (arg[0] == NULL || arg[1] == NULL) {
+        // -1 is a valid priority, so errno is what says whether it failed
         errno = 0;
         prio = getpriority(PRIO_PROCESS, pid);
-        if (errno==0)
-            printf("Priority of process %d is %d\n", pid, prio);
+        if (prio == -1 && errno != 0)
+            ErrorSis("get priority of process", arg[0]);
         else
-            ErrorSis("get priority of", arg[0]);
+            printf("Priority of process %d is %d\n", (int) pid, prio);
+        return;
     }
-        else {
-            value = atoi(arg[1]);
-                if (setpriority(PRIO_PROCESS, pid, value)==-1){
-                    ErrorSis("set priority of", arg[0]);
-                }
-        }
+
+    if (LeerPrioridad(arg[1], &prio) == -1) {
+        printf("Invalid priority: %s (from -20 to 19)\n", arg[1]);
+        return;
+    }
+    if (setpriority(PRIO_PROCESS, pid, prio) == -1)
+        ErrorSis("change priority of process", arg[0]);
 }
 
-void Cmd_fork(char *arg[]){
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid==-1){
+void Cmd_fork(char *arg[])
+{
+    pid_t pid;
+
+    fflush(stdout);   // so the child does not get a copy of what is still in the buffer
+    if ((pid = fork()) == -1) {
         ErrorSis("create process", NULL);
+        return;
     }
-    else if (pid == 0){
-        printf("Executing process %d\n", getpid());
-        _exit(0);
+    if (pid == 0) {
+        // the child goes on as the shell. the background processes are children
+        // of the parent, not of this process, so its list starts empty
+        BorrarProcesos();
+        printf("Executing process %d\n", (int) getpid());
+        return;
     }
-    else
-        waitpid(pid, NULL, 0);
+    waitpid(pid, NULL, 0);
 }
 
 void Cmd_ejec(char *arg[]){
@@ -2569,15 +2656,18 @@ void Cmd_ejecpri(char *arg[]){
     return;
     }
     if (LeerPrioridad(arg[0], &prio)==-1){
-        printf("Invalid priority: %s\n", arg[0]);
+        printf("Invalid priority: %s (from -20 to 19)\n", arg[0]);
         return;
     }
     Ejecutar(arg + 1, &prio);
 }
 
+// runs progspec in a new process and waits for it to finish
 void LanzarPrimerPlano(char *arg[], int *prio){
-    fflush(stdout);
-    pid_t pid = fork();
+    pid_t pid;
+
+    fflush(stdout);   // so the child does not get a copy of what is still in the buffer
+    pid = fork();
     if (pid==-1){
         ErrorSis("create process", NULL);
         return;
@@ -2606,7 +2696,7 @@ void Cmd_pplanopri(char *arg[]){
         return;
     }
     if (LeerPrioridad(arg[0], &prio)==-1){
-        printf("Invalid priority: %s\n", arg[0]);
+        printf("Invalid priority: %s (from -20 to 19)\n", arg[0]);
         return;
     }
     LanzarPrimerPlano(arg + 1, &prio);
@@ -2678,7 +2768,8 @@ void DecidirComando(char *tr[])
             (*C[i].funcion)(tr + 1);
             return;
         }
-    printf("%s: command not found\n", tr[0]);
+    // anything that is not a shell command is a program to run in the foreground
+    LanzarPrimerPlano(tr, NULL);
 }
 
 int TrocearCadena(char *cadena, char *trozos[])
@@ -2718,7 +2809,8 @@ int main(int argc, char *argv[], char *envp[])
         if (fgets(entrada, MAXENTRADA, stdin) == NULL) {   // ctrl-D
             printf("\n");
             Cmd_fin(NULL);
-        };
-        fflush(stdout); 
+        }
+        ProcesarEntrada(entrada);
+        fflush(stdout);
     }
 }
