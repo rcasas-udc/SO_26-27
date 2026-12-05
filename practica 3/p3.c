@@ -1910,61 +1910,6 @@ uid_t uid;
                 uid = p->pw_uid;
                 if(setuid(uid)==-1)
                     ErrorSis("set credential", arg[1]);
-            }
-            else
-                printf("Invalid id\n");
-        }
-        else
-            printf("this command needs more arguments\n");
-    }
-    else{
-        uid = atoi(arg[0]);
-        if(setuid(uid)==-1)
-            ErrorSis("set credential", arg[0]);
-    }
-}
-
-void Cmd_prio(char *arg[]){
-    int pid, value, prio;
-    if (arg[0] == NULL){
-        printf("this command needs more arguments\n");
-    }
-    else {
-        pid = atoi(arg[0]);
-        if (arg[1]==NULL){
-            errno = 0;
-            prio = getpriority(PRIO_PROCESS, pid);
-            if (errno==0)
-                printf("%d\n", prio);
-            else
-                ErrorSis("get priority of", arg[0]);
-        }
-        else {
-            value = atoi(arg[1]);
-            if (value<=19 && value>=-20){
-                if (setpriority(PRIO_PROCESS, pid, value)==-1){
-                    ErrorSis("set priority of", arg[0]);
-                }
-            }
-            else
-            printf("priority must be between -20 and 19\n");
-        }
-    }     
-}
-
-void Cmd_fork(char *arg[]){
-    pid_t pid = fork();
-    if (pid==-1){
-        ErrorSis("create process", NULL);
-    }
-    else if (pid == 0){
-        printf("Child process pid: %d\n", getpid());
-        exit(0);
-    }
-    else
-        waitpid(pid, NULL, 0);
-}
-
 
 /*************PROCESSES (P3)************************/
 
