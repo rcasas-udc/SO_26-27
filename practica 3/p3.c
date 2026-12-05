@@ -2687,6 +2687,164 @@ void Cmd_pplanopri(char *arg[]){
     }
     RunFg(&arg[1], 1, value);
 }
+
+void Cmd_getuid(char *arg[]){
+    uid_t realid = getuid();
+    uid_t efecid = geteuid();
+    printf("Real credential: %d\nEfective credential: %d\n", realid, efecid);
+}
+
+void Cmd_setuid(char *arg[]){
+    uid_t uid;
+    if (arg[0] == NULL)
+        Cmd_getuid(arg);
+    else if (!strcmp(arg[0], "-l")) {
+        if (arg[1]!=NULL){
+            struct passwd *p = getpwnam(arg[1]);
+            if (p!=NULL){
+                uid = p->pw_uid;
+                if(setuid(uid)==-1)
+                    ErrorSis("set credential", arg[1]);
+            }
+            else
+                printf("Invalid id\n");
+        }
+        else
+            printf("this command needs more arguments\n");
+    }
+    else{
+        uid = atoi(arg[0]);
+        if(setuid(uid)==-1)
+            ErrorSis("set credential", arg[0]);
+    }
+}
+
+void Cmd_prio(char *arg[]){
+    int pid, value, prio;
+    if (arg[0] == NULL){
+        pid = getpid();
+    }
+    else {
+        pid = atoi(arg[0]);
+        if (arg[1]==NULL){
+            errno = 0;
+            prio = getpriority(PRIO_PROCESS, pid);
+            if (errno==0)
+                printf("%d\n", prio);
+            else
+                ErrorSis("get priority of", arg[0]);
+        }
+        else {
+            value = atoi(arg[1]);
+                if (setpriority(PRIO_PROCESS, pid, value)==-1){
+                    ErrorSis("set priority of", arg[0]);
+                }
+            }
+        }
+    }     
+}
+
+void Cmd_fork(char *arg[]){
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid==-1){
+        ErrorSis("create process", NULL);
+    }
+    else if (pid == 0){
+        printf("Executing process %d\n", getpid());
+        _exit(0);
+    }
+    else
+        waitpid(pid, NULL, 0);
+}
+
+
+int Ejecutar(char *arg[], int *prio)
+{
+    char *entorno[MAXENTRADA / 2];
+    char buf[PATH_MAX], *ejecutable;
+    int i, n = 0, pos;
+
+    // the first words that are names of environment variables make up the new environment
+    for (i = 0; arg[i] != NULL && (pos = BuscarVariable(arg[i], environ)) != -1; i++)
+        entorno[n++] = environ[pos];
+    entorno[n] = NULL;
+
+    if (arg[i] == NULL) {
+        printf("Missing the program to execute\n");
+        return -1;
+    }
+    if (prio != NULL && setpriority(PRIO_PROCESS, 0, *prio) == -1) {
+        ErrorSis("change priority", NULL);
+        return -1;
+    }
+
+    ejecutable = BuscarEjecutable(arg[i], buf, sizeof(buf));
+    if (n == 0)
+        execv(ejecutable, arg + i);   // keeps the current environment
+    else
+        execve(ejecutable, arg + i, entorno);
+    ErrorSis("execute", arg[i]);
+    return -1;
+}
+
+void Cmd_ejec(char *arg[]){
+    if (arg[0] == NULL) {
+        printf("Usage: ejec progspec\n");
+        return;
+    }
+    Ejecutar(arg, NULL);
+}
+
+void Cmd_ejecpri(char *arg[]){
+    int prio;
+    if (NumArgs(arg)<2){
+    printf("Usage: ejecpri prio progspec\n");
+    return;
+    }
+    if (LeerPrioridad(arg[0], &prio)==-1){
+        printf("Invalid priority: %s\n", arg[0]);
+        return;
+    }
+    Ejecutar(arg + 1, &prio);
+}
+
+void LanzarPrimerPlano(char *arg[], int *prio){
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid==-1){
+        ErrorSis("create process", NULL);
+        return;
+    }
+    if (pid == 0){
+        Ejecutar(arg, prio);
+        fflush(stdout);
+        _exit(255);
+    }
+    else
+        waitpid(pid, NULL, 0);
+}
+
+void Cmd_pplano(char *arg[]){
+    if (arg[0]==NULL){
+        printf("Usage: pplano progspec\n");
+        return;
+    }
+    LanzarPrimerPlano(arg, NULL);
+}
+
+void Cmd_pplanopri(char *arg[]){
+    int prio;
+    if (NumArgs(arg) < 2){
+        printf("Usage: pplanopri prio progspec\n");
+        return;
+    }
+    if (LeerPrioridad(arg[0], &prio)==-1){
+        printf("Invalid priority: %s\n", arg[0]);
+        return;
+    }
+    LanzarPrimerPlano(arg + 1, &prio);
+}
 /**************************SHELL**************************/
 
 struct COMANDO {
