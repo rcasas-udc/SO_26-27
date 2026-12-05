@@ -2541,153 +2541,6 @@ void Cmd_splanopri(char *arg[])
     }
     LanzarSegundoPlano(arg + 1, &prio);
 }
-void FreeEnv(char *env[]){
-    for (int n = 0; env[n] != NULL; n++)
-        free(env[n]);
-    env[0] = NULL;
-}
-
-int ParseProgSpec(char *arg[], char *env[]){
-    int i = 0, n = 0;
-
-    while (arg[i] != NULL && getenv(arg[i]) != NULL) {
-        env[n] = malloc(strlen(arg[i]) + strlen(getenv(arg[i])) + 2);
-        if (env[n] == NULL) {
-            ErrorSis("allocate memory", NULL);
-            env[n] = NULL;
-            FreeEnv(env);
-            return -1;
-        }
-        sprintf(env[n], "%s=%s", arg[i], getenv(arg[i]));
-        n++;
-        i++;
-    }
-    env[n] = NULL;
-    if (arg[i] == NULL) {
-        FreeEnv(env);
-        return -1;
-    }
-    return i;
-}
-
-char *SearchExec(char *name, char *buf, size_t size){
-    char *path, *copy, *dir;
-
-    if (strchr(name, '/') != NULL) {
-        snprintf(buf, size, "%s", name);
-        return buf;
-    }
-    path = getenv("PATH");
-    if (path == NULL || (copy = strdup(path)) == NULL)
-        return NULL;
-    for (dir = strtok(copy, ":"); dir != NULL; dir = strtok(NULL, ":")) {
-        snprintf(buf, size, "%s/%s", dir, name);
-        if (access(buf, X_OK) == 0) {
-            free(copy);
-            return buf;
-        }
-    }
-    free(copy);
-    return NULL;
-}
-
-void ExecProg(char *arg[], char *env[], int pos){
-    char path[PATH_MAX];
-
-    if (env[0] == NULL)
-        execvp(arg[pos], &arg[pos]);
-    else if (SearchExec(arg[pos], path, sizeof(path)) != NULL)
-        execve(path, &arg[pos], env);
-    else
-        errno = ENOENT;
-    ErrorSis("execute", arg[pos]);
-}
-
-int ReadPrio(char *s, int *value){
-    char *end;
-    long v;
-
-    errno = 0;
-    v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v < -20 || v > 19)
-        return 0;
-    *value = (int)v;
-    return 1;
-}
-
-void RunFg(char *arg[], int usePrio, int value){
-    char *env[MAXENTRADA];
-    int pos = ParseProgSpec(arg, env);
-    pid_t pid;
-
-    if (pos == -1) {
-        printf("this command needs more arguments\n");
-        return;
-    }
-    pid = fork();
-    if (pid == -1)
-        ErrorSis("create process", NULL);
-    else if (pid == 0) {
-        if (usePrio && setpriority(PRIO_PROCESS, 0, value) == -1) {
-            ErrorSis("set priority of", arg[pos]);
-            _exit(255);
-        }
-        ExecProg(arg, env, pos);
-        _exit(255);
-    }
-    else
-        waitpid(pid, NULL, 0);
-    FreeEnv(env);
-}
-
-void Cmd_ejec(char *arg[]){
-    char *env[MAXENTRADA];
-    int pos = ParseProgSpec(arg, env);
-
-    if (pos == -1) {
-        printf("this command needs more arguments\n");
-        return;
-    }
-    ExecProg(arg, env, pos);   /* solo vuelve si falla */
-    FreeEnv(env);
-}
-
-void Cmd_ejecpri(char *arg[]){
-    int value;
-
-    if (arg[0] == NULL || arg[1] == NULL) {
-        printf("this command needs more arguments\n");
-        return;
-    }
-    if (!ReadPrio(arg[0], &value)) {
-        printf("priority must be between -20 and 19\n");
-        return;
-    }
-    if (setpriority(PRIO_PROCESS, 0, value) == -1) {
-        ErrorSis("set priority of", arg[0]);
-        return;
-    }
-    Cmd_ejec(&arg[1]);
-}
-
-void Cmd_pplano(char *arg[]){
-    RunFg(arg, 0, 0);
-}
-
-void Cmd_pplanopri(char *arg[]){
-    int value;
-
-    if (arg[0] == NULL || arg[1] == NULL) {
-        printf("this command needs more arguments\n");
-        return;
-    }
-    if (!ReadPrio(arg[0], &value)) {
-        printf("priority must be between -20 and 19\n");
-        return;
-    }
-    RunFg(&arg[1], 1, value);
-}
-
 void Cmd_getuid(char *arg[]){
     uid_t realid = getuid();
     uid_t efecid = geteuid();
@@ -2724,24 +2577,22 @@ void Cmd_prio(char *arg[]){
     if (arg[0] == NULL){
         pid = getpid();
     }
-    else {
+    else
         pid = atoi(arg[0]);
-        if (arg[1]==NULL){
-            errno = 0;
-            prio = getpriority(PRIO_PROCESS, pid);
-            if (errno==0)
-                printf("%d\n", prio);
-            else
-                ErrorSis("get priority of", arg[0]);
-        }
+    if (arg[1]==NULL){
+        errno = 0;
+        prio = getpriority(PRIO_PROCESS, pid);
+        if (errno==0)
+            printf("Priority of process %d is %d\n", pid, prio);
+        else
+            ErrorSis("get priority of", arg[0]);
+    }
         else {
             value = atoi(arg[1]);
                 if (setpriority(PRIO_PROCESS, pid, value)==-1){
                     ErrorSis("set priority of", arg[0]);
                 }
-            }
         }
-    }     
 }
 
 void Cmd_fork(char *arg[]){
@@ -2756,36 +2607,6 @@ void Cmd_fork(char *arg[]){
     }
     else
         waitpid(pid, NULL, 0);
-}
-
-
-int Ejecutar(char *arg[], int *prio)
-{
-    char *entorno[MAXENTRADA / 2];
-    char buf[PATH_MAX], *ejecutable;
-    int i, n = 0, pos;
-
-    // the first words that are names of environment variables make up the new environment
-    for (i = 0; arg[i] != NULL && (pos = BuscarVariable(arg[i], environ)) != -1; i++)
-        entorno[n++] = environ[pos];
-    entorno[n] = NULL;
-
-    if (arg[i] == NULL) {
-        printf("Missing the program to execute\n");
-        return -1;
-    }
-    if (prio != NULL && setpriority(PRIO_PROCESS, 0, *prio) == -1) {
-        ErrorSis("change priority", NULL);
-        return -1;
-    }
-
-    ejecutable = BuscarEjecutable(arg[i], buf, sizeof(buf));
-    if (n == 0)
-        execv(ejecutable, arg + i);   // keeps the current environment
-    else
-        execve(ejecutable, arg + i, entorno);
-    ErrorSis("execute", arg[i]);
-    return -1;
 }
 
 void Cmd_ejec(char *arg[]){
